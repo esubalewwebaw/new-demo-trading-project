@@ -1,0 +1,363 @@
+import { createClient } from '@/lib/supabase/server'
+import { createAdminClient } from '@/lib/supabase/server'
+import { NextRequest, NextResponse } from 'next/server'
+
+export async function GET(request: NextRequest) {
+  try {
+    console.log('[v0] Fetching trades...')
+    
+    const supabase = await createClient()
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    }
+
+    // Get account type from query params (default: live)
+    const accountType = request.nextUrl.searchParams.get('type') || 'live'
+    console.log('[v0] Fetching trades for account type:', accountType)
+
+    // First get the trading account ID for the specified type
+    const { data: accounts, error: accountError } = await supabase
+      .from('trading_accounts')
+      .select('id')
+      .eq('user_id', user.id)
+      .eq('account_type', accountType)
+
+    if (accountError || !accounts || accounts.length === 0) {
+      console.log('[v0] No trading account found for user:', user.id)
+      return NextResponse.json([])
+    }
+
+    const accountId = accounts[0].id
+    console.log('[v0] Found account ID:', accountId)
+
+    // Now fetch trades for that account - fetch ALL trades (pending and closed)
+    const { data: trades, error: fetchError } = await supabase
+      .from('trades')
+      .select()
+      .eq('account_id', accountId)
+      .order('created_at', { ascending: false })
+
+    if (fetchError) {
+      console.error('[v0] Fetch trades error:', fetchError)
+      return NextResponse.json({ error: fetchError.message }, { status: 400 })
+    }
+
+    console.log('[v0] Fetched trades:', trades?.length)
+
+    // Transform trades to match UI format
+    const transformedTrades = (trades || []).map((trade: any) => {
+      const durationSec = Math.floor((new Date(trade.exit_time).getTime() - new Date(trade.entry_time).getTime()) / 1000);
+      const isCompleted = new Date() >= new Date(trade.exit_time);
+      
+      // Determine result: if trade is closed (explicitly marked in DB), use that status
+      // Otherwise calculate from profit_loss value with clear logic
+      let result = 'pending';
+      if (isCompleted || trade.status === 'closed') {
+        // Use explicit logic: positive = win, zero or negative = loss
+        // This matches the database calculation in POST endpoint
+        result = (trade.profit_loss && Number(trade.profit_loss) > 0) ? 'win' : 'loss';
+      }
+      
+      return {
+        id: trade.id,
+        pair: trade.symbol,
+        direction: trade.type === 'buy' ? 'up' : 'down',
+        amount: trade.quantity,
+        entry_price: trade.entry_price,
+        exit_price: trade.current_price,
+        result: result,
+        profit: trade.profit_loss,
+        duration: durationSec,
+        status: isCompleted ? 'closed' : trade.status,
+        created_at: trade.created_at,
+      };
+    })
+
+    return NextResponse.json(transformedTrades)
+  } catch (error) {
+    console.error('[v0] Trades fetch error:', error)
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Server error' },
+      { status: 500 }
+    )
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const supabase = await createClient()
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    }
+
+    const body = await request.json()
+    const { pair, market, direction, amount, duration, entryPrice, exitPrice, accountType } = body
+
+    console.log('[v0] Creating trade:', { pair, direction, amount, accountType })
+
+    // First, get the trading account
+    const { data: accounts, error: accountError } = await supabase
+      .from('trading_accounts')
+      .select('id, balance')
+      .eq('user_id', user.id)
+      .eq('account_type', accountType)
+
+    if (accountError) {
+      console.error('[v0] Error fetching account:', accountError)
+      return NextResponse.json({ error: accountError.message }, { status: 400 })
+    }
+
+    if (!accounts || accounts.length === 0) {
+      console.error('[v0] No trading account found')
+      return NextResponse.json({ error: 'Trading account not found' }, { status: 400 })
+    }
+
+    const accountId = accounts[0].id
+    const currentBalance = accounts[0].balance || 0
+
+    // Validate sufficient balance for trade amount
+    if (amount > currentBalance) {
+      return NextResponse.json({ error: 'Insufficient balance for this trade' }, { status: 400 })
+    }
+
+    // Calculate exit_time and determine profit percentage based on duration
+    const entryTime = new Date()
+    const exitTime = new Date(entryTime.getTime() + duration * 1000)
+
+    // Profit percentages based on duration
+    const getProfitPercentage = (durationSeconds: number): number => {
+      if (durationSeconds <= 30) return 0.07;      // 7% for 30s
+      if (durationSeconds <= 60) return 0.115;     // 11.5% for 60s
+      if (durationSeconds <= 120) return 0.15;     // 15% for 120s
+      if (durationSeconds <= 180) return 0.18;     // 18% for 180s
+      return 0.24;                                  // 24% for MEGA (>180s)
+    }
+
+    const profitPercentage = getProfitPercentage(duration)
+    console.log('[v0] Duration:', duration, 'seconds, Profit percentage:', (profitPercentage * 100) + '%')
+
+    // Determine trade result based on admin trade control mode
+    let tradeMode = 'auto'
+    let calculatedResult = 'loss'
+    let payout = 0
+    
+    // Fetch trade mode from Supabase database (persistent)
+    try {
+      const adminClient = await createAdminClient()
+      const { data: controlData, error: controlError } = await adminClient
+        .from('user_trade_control')
+        .select('trade_mode')
+        .eq('user_id', user.id)
+        .single()
+      
+      if (controlData && !controlError) {
+        tradeMode = controlData.trade_mode || 'auto'
+        console.log('[v0] Trade mode from database:', tradeMode)
+      } else if (controlError?.code === 'PGRST116') {
+        // Row doesn't exist - user has no forced trade mode
+        tradeMode = 'auto'
+        console.log('[v0] No trade mode set in database, defaulting to auto')
+      } else {
+        console.log('[v0] Error fetching trade mode from database, defaulting to auto')
+        tradeMode = 'auto'
+      }
+    } catch (error) {
+      console.log('[v0] Could not fetch from database, defaulting to auto mode')
+      tradeMode = 'auto'
+    }
+
+    console.log('[v0] Trade mode for user', user.id, ':', tradeMode, 'Type:', typeof tradeMode)
+
+    // Determine result based on mode - ensure proper comparison
+    const normalizedMode = String(tradeMode).toLowerCase().trim()
+    console.log('[v0] Normalized mode:', normalizedMode, 'Comparison win:', normalizedMode === 'win', 'Comparison lose:', normalizedMode === 'lose', 'Comparison auto:', normalizedMode === 'auto')
+    
+    if (normalizedMode === 'win') {
+      calculatedResult = 'win'
+      payout = amount * (1 + profitPercentage)
+      console.log('[v0] WIN MODE: Trade will result in WIN with', (profitPercentage * 100) + '% profit, payout:', payout)
+    } else if (normalizedMode === 'lose') {
+      calculatedResult = 'loss'
+      payout = amount * (1 - profitPercentage)
+      console.log('[v0] LOSE MODE: Trade will result in LOSS with', (profitPercentage * 100) + '% loss, payout:', payout)
+    } else {
+      // AUTO mode - use 50/50 random simulation
+      const randomResult = Math.random() < 0.5 ? 'win' : 'loss'
+      calculatedResult = randomResult
+      payout = randomResult === 'win' ? amount * (1 + profitPercentage) : amount * (1 - profitPercentage)
+      console.log('[v0] AUTO MODE: Random 50/50 result =', calculatedResult, 'payout:', payout)
+    }
+
+    console.log('[v0] Final trade outcome:', { tradeMode: normalizedMode, calculatedResult, amount, profitPercentage: (profitPercentage * 100) + '%', payout })
+
+    // Calculate profit/loss amount based on result
+    const profitLossAmount = calculatedResult === 'win' ? amount * profitPercentage : -amount * profitPercentage
+    console.log('[v0] Profit/Loss amount calculated:', profitLossAmount, '(for a', calculatedResult, 'trade)')
+
+    // Insert new trade with "pending" status while countdown is active
+    const { data: newTrade, error: insertError } = await supabase
+      .from('trades')
+      .insert({
+        user_id: user.id,
+        account_id: accountId,
+        symbol: pair,
+        type: direction === 'up' ? 'buy' : 'sell',
+        entry_price: entryPrice,
+        current_price: exitPrice,
+        quantity: amount,
+        entry_time: entryTime.toISOString(),
+        exit_time: exitTime.toISOString(),
+        profit_loss: profitLossAmount,
+        payout: payout, // Store payout for when trade completes
+        status: 'pending',
+      })
+      .select()
+      .single()
+
+    if (insertError) {
+      console.error('[v0] Insert trade error:', insertError)
+      return NextResponse.json({ error: insertError.message }, { status: 400 })
+    }
+
+    // Transform response to match UI expectations
+    const transformedTrade = {
+      id: newTrade.id,
+      pair: newTrade.symbol,
+      market,
+      direction: newTrade.type === 'buy' ? 'up' : 'down',
+      amount: newTrade.quantity,
+      duration,
+      entry_price: newTrade.entry_price,
+      exit_price: newTrade.current_price,
+      result: calculatedResult,
+      profit: newTrade.profit_loss,
+      account_type: accountType,
+      status: 'pending',
+      created_at: newTrade.created_at,
+    }
+
+    console.log('[v0] Trade created successfully:', transformedTrade)
+    return NextResponse.json(transformedTrade)
+  } catch (error) {
+    console.error('[v0] Trade creation error:', error)
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Server error' },
+      { status: 500 }
+    )
+  }
+}
+
+export async function PUT(request: NextRequest) {
+  try {
+    const supabase = await createClient()
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    }
+
+    // Get all trades for this user - including both pending and closed
+    const { data: trades, error: tradesError } = await supabase
+      .from('trades')
+      .select('id, account_id, profit_loss, status, exit_time, payout, updated_at')
+      .eq('user_id', user.id)
+
+    if (tradesError) {
+      console.error('[v0] Error fetching trades:', tradesError)
+      return NextResponse.json({ error: tradesError.message }, { status: 400 })
+    }
+
+    // Get all accounts for this user
+    const { data: accounts, error: accountsError } = await supabase
+      .from('trading_accounts')
+      .select('id, balance, initial_balance, profit_loss, last_balance_update')
+      .eq('user_id', user.id)
+
+    if (accountsError) {
+      console.error('[v0] Error fetching accounts:', accountsError)
+      return NextResponse.json({ error: accountsError.message }, { status: 400 })
+    }
+
+    if (!accounts || accounts.length === 0) {
+      return NextResponse.json({ error: 'No trading accounts found' }, { status: 400 })
+    }
+
+    // Update each account's balance with profits from closed trades
+    for (const account of accounts) {
+      const accountTrades = trades?.filter((t: any) => t.account_id === account.id) || [];
+      
+      // Count ALL completed trades that haven't been settled yet (status still 'pending')
+      // This ensures we include all completed trades on the first balance update
+      const accountProfitLoss = accountTrades.reduce((sum: number, trade: any) => {
+        const isCompleted = new Date() >= new Date(trade.exit_time);
+        const tradeTimestamp = new Date(trade.updated_at).getTime();
+        const lastUpdateTimestamp = account.last_balance_update ? new Date(account.last_balance_update).getTime() : 0;
+        
+        // Count if: (1) trade is completed AND (2) status is pending AND (3) trade was created after last balance update
+        // This prevents double-counting while ensuring all completed trades are included
+        if (isCompleted && trade.status === 'pending' && tradeTimestamp > lastUpdateTimestamp) {
+          console.log('[v0] Counting profit for trade:', trade.id, 'profit:', trade.profit_loss);
+          return sum + (trade.profit_loss || 0);
+        }
+        return sum;
+      }, 0);
+
+      console.log('[v0] Account:', account.id, 'Profit to add:', accountProfitLoss, 'Last update:', account.last_balance_update);
+
+      if (accountProfitLoss !== 0) {
+        const newBalance = Math.max(0, account.balance + accountProfitLoss);
+        const newProfitLoss = (account.profit_loss || 0) + accountProfitLoss;
+        const now = new Date().toISOString();
+
+        console.log('[v0] Updating account balance - Current:', account.balance, 'Adding PnL:', accountProfitLoss, 'New Balance:', newBalance, '(protected from negative)');
+
+        const { error: updateError } = await supabase
+          .from('trading_accounts')
+          .update({
+            balance: newBalance,
+            equity: newBalance,
+            free_margin: newBalance,
+            profit_loss: newProfitLoss,
+            last_balance_update: now,
+          })
+          .eq('id', account.id)
+
+        if (updateError) {
+          console.error('[v0] Error updating account balance:', updateError);
+        } else {
+          console.log('[v0] Account balance updated successfully');
+        }
+
+        // Mark completed trades as closed to prevent re-processing
+        const { error: tradeUpdateError } = await supabase
+          .from('trades')
+          .update({ status: 'closed', updated_at: now })
+          .eq('account_id', account.id)
+          .eq('status', 'pending')
+          .gte('exit_time', new Date(new Date().getTime() - 1000).toISOString()) // Only mark trades that have exited
+
+        if (tradeUpdateError) {
+          console.error('[v0] Error marking trades as closed:', tradeUpdateError);
+        }
+      }
+    }
+
+    return NextResponse.json({ success: true })
+  } catch (error) {
+    console.error('[v0] Balance update error:', error)
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Server error' },
+      { status: 500 }
+    )
+  }
+}

@@ -1,0 +1,178 @@
+import { createClient } from '@/lib/supabase/server'
+import { NextRequest, NextResponse } from 'next/server'
+
+export async function GET(request: NextRequest) {
+  try {
+    console.log('[v0] Trading accounts API called')
+    
+    const supabase = await createClient()
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    }
+
+    const type = request.nextUrl.searchParams.get('type') || 'live'
+    console.log('[v0] Fetching', type, 'account for user:', user.id)
+
+    // Get trading accounts for this user
+    const { data: accounts, error: fetchError } = await supabase
+      .from('trading_accounts')
+      .select()
+      .eq('user_id', user.id)
+      .eq('account_type', type)
+
+    if (fetchError) {
+      console.error('[v0] Fetch error:', fetchError)
+      // Gracefully handle RLS errors by creating default account
+      console.log('[v0] RLS error detected, creating default account')
+      const defaultAccount = {
+        user_id: user.id,
+        account_type: type,
+        balance: type === 'demo' ? 10000 : 0,
+        initial_balance: type === 'demo' ? 10000 : 0,
+        equity: type === 'demo' ? 10000 : 0,
+        free_margin: type === 'demo' ? 10000 : 0,
+      }
+      return NextResponse.json(defaultAccount)
+    }
+
+    console.log('[v0] Fetched trading accounts:', accounts?.length)
+
+    // If account exists, return it as single object
+    if (accounts && accounts.length > 0) {
+      console.log('[v0] Returning existing account')
+      return NextResponse.json(accounts[0])
+    }
+
+    // If no account exists, create one
+    console.log('[v0] No account found, creating new', type, 'account')
+    
+    const { data: newAccount, error: createError } = await supabase
+      .from('trading_accounts')
+      .insert({
+        user_id: user.id,
+        account_type: type,
+        balance: type === 'demo' ? 10000 : 0,
+        initial_balance: type === 'demo' ? 10000 : 0,
+        equity: type === 'demo' ? 10000 : 0,
+        free_margin: type === 'demo' ? 10000 : 0,
+      })
+      .select()
+
+    if (createError) {
+      console.error('[v0] Create account error:', createError)
+      // Gracefully return default account if creation fails
+      const defaultAccount = {
+        user_id: user.id,
+        account_type: type,
+        balance: type === 'demo' ? 10000 : 0,
+        initial_balance: type === 'demo' ? 10000 : 0,
+        equity: type === 'demo' ? 10000 : 0,
+        free_margin: type === 'demo' ? 10000 : 0,
+      }
+      return NextResponse.json(defaultAccount)
+    }
+
+    console.log('[v0] Created new account')
+    return NextResponse.json(newAccount[0] || newAccount)
+  } catch (error) {
+    console.error('[v0] Trading accounts error:', error)
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Server error' },
+      { status: 500 }
+    )
+  }
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const supabase = await createClient()
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    }
+
+    const body = await request.json()
+    const { balance, accountType } = body
+
+    if (balance === undefined || balance < 0) {
+      return NextResponse.json(
+        { error: 'Invalid balance value' },
+        { status: 400 }
+      )
+    }
+
+    const type = accountType || 'live'
+    console.log('[v0] Updating', type, 'account balance to:', balance)
+
+    // Get trading account
+    const { data: accounts, error: fetchError } = await supabase
+      .from('trading_accounts')
+      .select()
+      .eq('user_id', user.id)
+      .eq('account_type', type)
+
+    if (fetchError) {
+      console.error('[v0] Fetch account error:', fetchError)
+      return NextResponse.json({ error: fetchError.message }, { status: 400 })
+    }
+
+    if (!accounts || accounts.length === 0) {
+      console.log('[v0] Account not found, creating new', type, 'account')
+      // Create account if it doesn't exist
+      const { data: newAccount, error: createError } = await supabase
+        .from('trading_accounts')
+        .insert({
+          user_id: user.id,
+          account_type: type,
+          balance,
+          initial_balance: type === 'demo' ? 10000 : balance,
+          equity: balance,
+          free_margin: balance,
+        })
+        .select()
+
+      if (createError) {
+        console.error('[v0] Create account error:', createError)
+        return NextResponse.json({ error: createError.message }, { status: 400 })
+      }
+
+      return NextResponse.json(newAccount[0] || newAccount)
+    }
+
+    const account = accounts[0]
+
+    // Update trading account balance
+    const { data: updated, error: updateError } = await supabase
+      .from('trading_accounts')
+      .update({
+        balance,
+        initial_balance: balance,
+        equity: balance,
+        free_margin: balance,
+      })
+      .eq('id', account.id)
+      .eq('user_id', user.id)
+      .select()
+
+    if (updateError) {
+      console.error('[v0] Update account error:', updateError)
+      return NextResponse.json({ error: updateError.message }, { status: 400 })
+    }
+
+    console.log('[v0] Updated account balance')
+    return NextResponse.json(updated[0] || updated)
+  } catch (error) {
+    console.error('[v0] Trading accounts update error:', error)
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Server error' },
+      { status: 500 }
+    )
+  }
+}
