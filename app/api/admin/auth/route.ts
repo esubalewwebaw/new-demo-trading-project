@@ -1,19 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { SignJWT, jwtVerify } from 'jose'
-import { timingSafeEqual, randomInt, createHash } from 'crypto'
+import { timingSafeEqual, randomInt, randomUUID, createHash } from 'crypto'
 import { recordAudit, getRequestIp } from '@/lib/audit-log'
 import { alertAdminLogin } from '@/lib/security-alerts'
+import { isAdminPasswordConfigured, verifyAdminPassword } from '@/lib/admin-password'
+import { sendTwoFactorEmail } from '@/lib/send-2fa-email'
 
 // Admin credentials MUST come from the environment — there are no fallbacks.
 // A hardcoded JWT secret would let anyone forge a valid admin session, and a
 // hardcoded password is a public backdoor. If any of these are missing the
 // admin auth endpoint refuses to operate (fail closed).
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL
-const ADMIN_PASSWORD_DEFAULT = process.env.ADMIN_PASSWORD
 const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET
 
 const CODE_TTL_MS = 10 * 60 * 1000 // 10 minutes
-const CODE_KEY = 'admin_2fa_code' // row key in admin_settings
 
 function assertConfigured(): { email: string; secret: string } {
   if (!ADMIN_EMAIL || !ADMIN_JWT_SECRET) {
@@ -41,53 +41,46 @@ function hashCode(code: string): string {
   return createHash('sha256').update(`${ADMIN_JWT_SECRET}:${code}`).digest('hex')
 }
 
-/** Returns the current effective admin password (DB override takes precedence). */
-async function getAdminPassword(): Promise<string | null> {
-  try {
-    const { createAdminClient } = await import('@/lib/supabase/server')
-    const supabase = await createAdminClient()
-    const { data } = await supabase
-      .from('admin_settings')
-      .select('value')
-      .eq('key', 'admin_password')
-      .single()
-    return data?.value || ADMIN_PASSWORD_DEFAULT || null
-  } catch {
-    return ADMIN_PASSWORD_DEFAULT || null
-  }
+async function storeCode(adminEmail: string, codeHash: string, expiresAt: number): Promise<void> {
+  const { createAdminClient } = await import('@/lib/supabase/server')
+  const supabase = await createAdminClient()
+  await clearCode(adminEmail)
+  const { error } = await supabase.from('admin_login_codes').insert({
+    id: randomUUID(),
+    email: adminEmail,
+    code_hash: codeHash,
+    expires_at: new Date(expiresAt).toISOString(),
+    consumed: false,
+    created_at: new Date().toISOString(),
+  })
+  if (error) throw new Error(`Failed to store admin login code: ${error.message}`)
 }
 
-async function storeCode(codeHash: string, expiresAt: number): Promise<void> {
+async function readCode(
+  adminEmail: string,
+): Promise<{ codeHash: string; expiresAt: number } | null> {
+  const { createAdminClient } = await import('@/lib/supabase/server')
+  const supabase = await createAdminClient()
+  const { data, error } = await supabase
+    .from('admin_login_codes')
+    .select('code_hash, expires_at')
+    .eq('email', adminEmail)
+    .eq('consumed', false)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+  if (error || !data?.code_hash || !data.expires_at) return null
+  return { codeHash: data.code_hash, expiresAt: new Date(data.expires_at).getTime() }
+}
+
+async function clearCode(adminEmail: string): Promise<void> {
   const { createAdminClient } = await import('@/lib/supabase/server')
   const supabase = await createAdminClient()
   await supabase
-    .from('admin_settings')
-    .upsert(
-      { key: CODE_KEY, value: JSON.stringify({ codeHash, expiresAt }) },
-      { onConflict: 'key' },
-    )
-}
-
-async function readCode(): Promise<{ codeHash: string; expiresAt: number } | null> {
-  const { createAdminClient } = await import('@/lib/supabase/server')
-  const supabase = await createAdminClient()
-  const { data } = await supabase
-    .from('admin_settings')
-    .select('value')
-    .eq('key', CODE_KEY)
-    .single()
-  if (!data?.value) return null
-  try {
-    return JSON.parse(data.value)
-  } catch {
-    return null
-  }
-}
-
-async function clearCode(): Promise<void> {
-  const { createAdminClient } = await import('@/lib/supabase/server')
-  const supabase = await createAdminClient()
-  await supabase.from('admin_settings').delete().eq('key', CODE_KEY)
+    .from('admin_login_codes')
+    .update({ consumed: true })
+    .eq('email', adminEmail)
+    .eq('consumed', false)
 }
 
 const COOKIE_NAME = 'admin_session'
@@ -151,13 +144,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Email and password required' }, { status: 400 })
     }
 
-    const ADMIN_PASSWORD = await getAdminPassword()
-    if (!ADMIN_PASSWORD) {
+    if (typeof email !== 'string' || typeof password !== 'string') {
+      return NextResponse.json({ error: 'Email and password required' }, { status: 400 })
+    }
+
+    if (!(await isAdminPasswordConfigured())) {
       return NextResponse.json({ error: 'Admin auth is not configured' }, { status: 503 })
     }
 
-    const emailMatch = safeEqual(email, adminEmail)
-    const passwordMatch = safeEqual(password, ADMIN_PASSWORD)
+    const emailMatch = safeEqual(email.trim().toLowerCase(), adminEmail.trim().toLowerCase())
+    const passwordMatch = await verifyAdminPassword(password)
 
     if (!emailMatch || !passwordMatch) {
       await new Promise(r => setTimeout(r, 800))
@@ -175,30 +171,20 @@ export async function POST(request: NextRequest) {
     // Credentials OK — generate and email a one-time code.
     const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
     const expiresAt = Date.now() + CODE_TTL_MS
-    await storeCode(hashCode(code), expiresAt)
+    await storeCode(adminEmail, hashCode(code), expiresAt)
 
-    // Send via the existing email route so we reuse its Resend template.
-    // We MUST inspect the result: if Resend rejects the send (unverified
-    // domain, recipient not allowed in test mode, etc.) we surface it instead
-    // of falsely telling the user a code was sent.
-    const origin = new URL(request.url).origin
-    let emailSent = false
-    let emailError: string | null = null
-    try {
-      const sendRes = await fetch(`${origin}/api/email/send-2fa-code`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: adminEmail, code, userName: 'Administrator' }),
-      })
-      const sendJson = await sendRes.json().catch(() => ({}))
-      emailSent = sendRes.ok && sendJson?.success === true
-      if (!emailSent) {
-        emailError = sendJson?.error || `Email service returned ${sendRes.status}`
-        console.error('[admin-auth] 2FA email not delivered:', emailError)
-      }
-    } catch (err) {
-      emailError = err instanceof Error ? err.message : 'Email request failed'
-      console.error('[admin-auth] Failed to send 2FA email:', err)
+    // Send directly via Resend. Calling our own /api route over HTTP is
+    // blocked by Vercel Deployment Protection, so it must not be used here.
+    // We inspect the result so a rejected send is surfaced, not hidden.
+    const sendResult = await sendTwoFactorEmail({
+      email: adminEmail,
+      code,
+      userName: 'Administrator',
+    })
+    const emailSent = sendResult.success
+    const emailError = sendResult.success ? null : sendResult.error
+    if (!sendResult.success) {
+      console.error('[admin-auth] 2FA email not delivered:', sendResult.error)
     }
 
     await recordAudit({
@@ -211,7 +197,7 @@ export async function POST(request: NextRequest) {
 
     if (!emailSent) {
       // Do not pretend the code was sent. Clear it so the user starts clean.
-      await clearCode()
+      await clearCode(adminEmail)
       return NextResponse.json(
         {
           error:
@@ -243,12 +229,12 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: 'Verification code required' }, { status: 400 })
     }
 
-    const stored = await readCode()
+    const stored = await readCode(adminEmail)
     if (!stored) {
       return NextResponse.json({ error: 'No pending login. Start again.' }, { status: 400 })
     }
     if (Date.now() > stored.expiresAt) {
-      await clearCode()
+      await clearCode(adminEmail)
       return NextResponse.json({ error: 'Code expired. Start again.' }, { status: 400 })
     }
 
@@ -265,7 +251,7 @@ export async function PUT(request: NextRequest) {
     }
 
     // Success — consume the code and issue the session.
-    await clearCode()
+    await clearCode(adminEmail)
     await recordAudit({
       action: 'admin_login_success',
       entity: 'admin_session',
