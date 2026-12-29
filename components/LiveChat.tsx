@@ -72,7 +72,7 @@ export default function LiveChat() {
 
         // Create and load Tawk script
         const script = document.createElement('script');
-        script.src = 'https://embed.tawk.to/69a2fdd303cc5c1c3465cf79/1jiiav0ud';
+        script.src = 'https://embed.tawk.to/6b340f0966c8514443296e37/1kb1llfat';
         script.async = true;
         script.charset = 'UTF-8';
         script.setAttribute('crossorigin', '*');
