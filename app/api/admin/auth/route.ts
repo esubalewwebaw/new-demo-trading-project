@@ -4,6 +4,7 @@ import { timingSafeEqual, randomInt, randomUUID, createHash } from 'crypto'
 import { recordAudit, getRequestIp } from '@/lib/audit-log'
 import { alertAdminLogin } from '@/lib/security-alerts'
 import { isAdminPasswordConfigured, verifyAdminPassword } from '@/lib/admin-password'
+import { sendTwoFactorEmail } from '@/lib/send-2fa-email'
 
 // Admin credentials MUST come from the environment — there are no fallbacks.
 // A hardcoded JWT secret would let anyone forge a valid admin session, and a
@@ -172,28 +173,18 @@ export async function POST(request: NextRequest) {
     const expiresAt = Date.now() + CODE_TTL_MS
     await storeCode(adminEmail, hashCode(code), expiresAt)
 
-    // Send via the existing email route so we reuse its Resend template.
-    // We MUST inspect the result: if Resend rejects the send (unverified
-    // domain, recipient not allowed in test mode, etc.) we surface it instead
-    // of falsely telling the user a code was sent.
-    const origin = new URL(request.url).origin
-    let emailSent = false
-    let emailError: string | null = null
-    try {
-      const sendRes = await fetch(`${origin}/api/email/send-2fa-code`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: adminEmail, code, userName: 'Administrator' }),
-      })
-      const sendJson = await sendRes.json().catch(() => ({}))
-      emailSent = sendRes.ok && sendJson?.success === true
-      if (!emailSent) {
-        emailError = sendJson?.error || `Email service returned ${sendRes.status}`
-        console.error('[admin-auth] 2FA email not delivered:', emailError)
-      }
-    } catch (err) {
-      emailError = err instanceof Error ? err.message : 'Email request failed'
-      console.error('[admin-auth] Failed to send 2FA email:', err)
+    // Send directly via Resend. Calling our own /api route over HTTP is
+    // blocked by Vercel Deployment Protection, so it must not be used here.
+    // We inspect the result so a rejected send is surfaced, not hidden.
+    const sendResult = await sendTwoFactorEmail({
+      email: adminEmail,
+      code,
+      userName: 'Administrator',
+    })
+    const emailSent = sendResult.success
+    const emailError = sendResult.success ? null : sendResult.error
+    if (!sendResult.success) {
+      console.error('[admin-auth] 2FA email not delivered:', sendResult.error)
     }
 
     await recordAudit({
