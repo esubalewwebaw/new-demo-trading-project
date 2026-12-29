@@ -31,13 +31,25 @@ export async function POST(request: NextRequest) {
       },
     })
 
+    const alreadyRegisteredMessage =
+      'This email is already registered. Please sign in instead, or use "Forgot password" if you don\'t remember your password.'
+
     if (authError) {
+      if (authError.code === 'user_already_exists' || /already registered/i.test(authError.message)) {
+        return NextResponse.json({ error: alreadyRegisteredMessage }, { status: 409 })
+      }
       console.error('[v0] Auth signup error:', authError.message)
       return NextResponse.json({ error: authError.message }, { status: 400 })
     }
 
     if (!authData.user) {
       return NextResponse.json({ error: 'User creation failed' }, { status: 500 })
+    }
+
+    // With email confirmation on, Supabase returns a placeholder user with no identities
+    // instead of an error when the email already exists.
+    if (authData.user.identities?.length === 0) {
+      return NextResponse.json({ error: alreadyRegisteredMessage }, { status: 409 })
     }
 
     const userId = authData.user.id
