@@ -28,14 +28,18 @@ export function getRequestIp(request: NextRequest): string | null {
 export async function recordAudit(entry: AuditEntry): Promise<void> {
   try {
     const supabase = await createAdminClient()
-    await supabase.from('admin_audit_log').insert({
+    // The legacy table has no entity columns, so entity info lives in details.
+    const { error } = await supabase.from('admin_audit_log').insert({
       action: entry.action,
-      entity: entry.entity ?? null,
-      entity_id: entry.entityId ?? null,
-      actor: entry.actor ?? null,
-      ip_address: entry.ipAddress ?? null,
-      details: entry.details ?? {},
+      actor_email: entry.actor ?? null,
+      ip: entry.ipAddress ?? null,
+      details: {
+        ...(entry.details ?? {}),
+        entity: entry.entity ?? null,
+        entity_id: entry.entityId ?? null,
+      },
     })
+    if (error) console.error('[audit] Failed to record audit entry:', error.message)
   } catch (err) {
     console.error('[audit] Failed to record audit entry:', err)
   }

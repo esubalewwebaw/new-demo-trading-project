@@ -6,6 +6,11 @@ import { alertDepositAddressChange } from '@/lib/security-alerts';
 
 const ADMIN_ACTOR = process.env.ADMIN_EMAIL || 'admin';
 
+// The table stores the on/off flag as `enabled`; the admin page reads `is_active`.
+function toClient<T extends { enabled?: boolean | null }>(row: T) {
+  return { ...row, is_active: row.enabled !== false };
+}
+
 // GET - Fetch all deposit addresses (admin sees all, including inactive)
 export async function GET(request: NextRequest) {
   try {
@@ -19,6 +24,7 @@ export async function GET(request: NextRequest) {
     const { data, error } = await supabase
       .from('deposit_addresses')
       .select('*')
+      .order('sort_order', { ascending: true, nullsFirst: false })
       .order('coin', { ascending: true })
       .order('network', { ascending: true });
 
@@ -27,7 +33,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
 
-    return NextResponse.json(data || []);
+    return NextResponse.json((data || []).map(toClient));
   } catch (error) {
     console.error('[Admin] Error in GET deposit-addresses:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
@@ -58,7 +64,7 @@ export async function POST(request: NextRequest) {
         coin: coin.toUpperCase(),
         network,
         address,
-        is_active: true,
+        enabled: true,
       })
       .select()
       .single();
@@ -85,7 +91,7 @@ export async function POST(request: NextRequest) {
       after: data.address,
     });
 
-    return NextResponse.json(data);
+    return NextResponse.json(toClient(data));
   } catch (error) {
     console.error('[Admin] Error in POST deposit-addresses:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
@@ -121,7 +127,7 @@ export async function PATCH(request: NextRequest) {
     if (coin !== undefined) updateData.coin = coin.toUpperCase();
     if (network !== undefined) updateData.network = network;
     if (address !== undefined) updateData.address = address;
-    if (is_active !== undefined) updateData.is_active = is_active;
+    if (is_active !== undefined) updateData.enabled = Boolean(is_active);
 
     const { data, error } = await supabase
       .from('deposit_addresses')
@@ -143,9 +149,9 @@ export async function PATCH(request: NextRequest) {
       ipAddress: ip,
       details: {
         before: existing
-          ? { coin: existing.coin, network: existing.network, address: existing.address, is_active: existing.is_active }
+          ? { coin: existing.coin, network: existing.network, address: existing.address, is_active: existing.enabled }
           : null,
-        after: { coin: data.coin, network: data.network, address: data.address, is_active: data.is_active },
+        after: { coin: data.coin, network: data.network, address: data.address, is_active: data.enabled },
       },
     });
 
@@ -162,7 +168,7 @@ export async function PATCH(request: NextRequest) {
       });
     }
 
-    return NextResponse.json(data);
+    return NextResponse.json(toClient(data));
   } catch (error) {
     console.error('[Admin] Error in PATCH deposit-addresses:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

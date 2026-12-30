@@ -30,7 +30,22 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: error.message }, { status: 500 });
     }
 
-    return NextResponse.json(data || []);
+    const rows = (data || []).map((row) => {
+      const details = (row.details ?? {}) as Record<string, unknown>;
+      const { entity, entity_id, ...rest } = details;
+      return {
+        id: row.id,
+        action: row.action,
+        entity: typeof entity === 'string' ? entity : null,
+        entity_id: typeof entity_id === 'string' ? entity_id : null,
+        actor: row.actor_email ?? null,
+        ip_address: row.ip ?? null,
+        details: rest,
+        created_at: row.created_at,
+      };
+    });
+
+    return NextResponse.json(rows);
   } catch (error) {
     console.error('[Admin] Error in GET audit-log:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
