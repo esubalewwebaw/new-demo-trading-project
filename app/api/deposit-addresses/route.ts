@@ -10,7 +10,8 @@ export async function GET() {
     const { data, error } = await supabase
       .from('deposit_addresses')
       .select('id, coin, network, address')
-      .eq('is_active', true)
+      .eq('enabled', true)
+      .order('sort_order', { ascending: true, nullsFirst: false })
       .order('coin', { ascending: true })
       .order('network', { ascending: true });
 
