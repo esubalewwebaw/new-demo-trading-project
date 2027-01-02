@@ -51,27 +51,43 @@ function shortText(value: unknown, maxLength: number): string | null {
   return trimmed
 }
 
-// Failed password attempts are stored in the audit log so the limit holds
-// across serverless instances. A lookup failure doesn't block withdrawals,
-// because the password itself is still required.
-async function countRecentPasswordFailures(userId: string): Promise<number> {
+const UNAVAILABLE_MESSAGE = 'Withdrawals are temporarily unavailable. Please try again later.'
+
+type AttemptReservation =
+  | { status: 'reserved'; attemptId: string }
+  | { status: 'limited' }
+  | { status: 'unavailable' }
+
+// The attempt is reserved atomically before the password is checked, so
+// parallel requests can't get extra guesses. Any lookup failure blocks the
+// request instead of skipping the limit.
+async function reservePasswordAttempt(userId: string): Promise<AttemptReservation> {
   try {
     const admin = await createAdminClient()
-    const since = new Date(Date.now() - PASSWORD_FAILURE_WINDOW_MS).toISOString()
-    const { count, error } = await admin
-      .from('admin_audit_log')
-      .select('id', { count: 'exact', head: true })
-      .eq('action', 'withdrawal_password_failed')
-      .eq('details->>user_id', userId)
-      .gte('created_at', since)
+    const { data, error } = await admin.rpc('reserve_withdrawal_password_attempt', {
+      p_user_id: userId,
+      p_max_attempts: MAX_PASSWORD_FAILURES,
+      p_window_seconds: PASSWORD_FAILURE_WINDOW_MS / 1000,
+    })
     if (error) {
-      console.error('[withdrawals] Password-failure lookup failed:', error.message)
-      return 0
+      console.error('[withdrawals] Password-attempt reservation failed:', error.message)
+      return { status: 'unavailable' }
     }
-    return count ?? 0
+    if (typeof data !== 'string' || !data) return { status: 'limited' }
+    return { status: 'reserved', attemptId: data }
   } catch (err) {
-    console.error('[withdrawals] Password-failure lookup failed:', err)
-    return 0
+    console.error('[withdrawals] Password-attempt reservation failed:', err)
+    return { status: 'unavailable' }
+  }
+}
+
+async function releasePasswordAttempt(attemptId: string) {
+  try {
+    const admin = await createAdminClient()
+    const { error } = await admin.from('withdrawal_password_attempts').delete().eq('id', attemptId)
+    if (error) console.error('[withdrawals] Could not clear password attempt:', error.message)
+  } catch (err) {
+    console.error('[withdrawals] Could not clear password attempt:', err)
   }
 }
 
@@ -123,7 +139,11 @@ export async function POST(request: NextRequest) {
 
     const ip = getRequestIp(request)
 
-    if ((await countRecentPasswordFailures(user.id)) >= MAX_PASSWORD_FAILURES) {
+    const reservation = await reservePasswordAttempt(user.id)
+    if (reservation.status === 'unavailable') {
+      return NextResponse.json({ error: UNAVAILABLE_MESSAGE }, { status: 503 })
+    }
+    if (reservation.status === 'limited') {
       return NextResponse.json(
         { error: 'Too many incorrect password attempts. Please wait 15 minutes and try again.' },
         { status: 429 }
@@ -152,70 +172,45 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Incorrect password' }, { status: 403 })
     }
 
-    // The account always comes from the server, never from the request body.
-    const { data: accounts, error: accountError } = await supabase
-      .from('trading_accounts')
-      .select('id, balance')
-      .eq('user_id', user.id)
-      .eq('account_type', 'live')
-      .order('created_at', { ascending: true })
-      .limit(1)
+    await releasePasswordAttempt(reservation.attemptId)
 
-    if (accountError) {
-      return NextResponse.json({ error: 'Could not load your trading account' }, { status: 500 })
-    }
-
-    const account = accounts?.[0]
-    if (!account) {
-      return NextResponse.json({ error: 'Trading account not found' }, { status: 404 })
-    }
-
-    // Pending requests count against the balance, so several requests
-    // can't add up to more than the user has.
-    const { data: pending, error: pendingError } = await supabase
-      .from('withdrawals')
-      .select('amount')
-      .eq('account_id', account.id)
-      .eq('status', 'pending')
-
-    if (pendingError) {
-      return NextResponse.json({ error: 'Could not verify your balance' }, { status: 500 })
-    }
-
-    const pendingTotal = (pending ?? []).reduce((sum, w) => sum + Number(w.amount || 0), 0)
-    const available = Number(account.balance || 0) - pendingTotal
-
-    if (withdrawalAmount > available + 1e-9) {
-      const shown = Math.max(0, available).toFixed(2)
-      return NextResponse.json(
-        {
-          error:
-            pendingTotal > 0
-              ? `Insufficient balance. Available: $${shown} (after $${pendingTotal.toFixed(2)} in pending withdrawals)`
-              : `Insufficient balance. Available: $${shown}`,
-        },
-        { status: 400 }
-      )
-    }
-
-    const { data: withdrawal, error } = await supabase
-      .from('withdrawals')
-      .insert({
-        user_id: user.id,
-        account_id: account.id,
-        amount: withdrawalAmount,
-        wallet_address: withdrawalAddress,
-        coin: withdrawalCoin,
-        network: withdrawalNetwork,
-        status: 'pending',
-        requested_at: new Date().toISOString(),
-        notes,
-      })
-      .select()
-      .single()
+    // One database transaction locks the live account, subtracts pending
+    // requests from the balance, and inserts, so parallel requests can't
+    // overcommit. The account and user always come from the server.
+    const admin = await createAdminClient()
+    const { data: withdrawal, error } = await admin.rpc('request_withdrawal', {
+      p_user_id: user.id,
+      p_amount: withdrawalAmount,
+      p_wallet_address: withdrawalAddress,
+      p_coin: withdrawalCoin,
+      p_network: withdrawalNetwork,
+      p_notes: notes,
+    })
 
     if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 })
+      const message = error.message ?? ''
+      if (message.startsWith('ACCOUNT_NOT_FOUND')) {
+        return NextResponse.json({ error: 'Trading account not found' }, { status: 404 })
+      }
+      if (message.startsWith('INSUFFICIENT_BALANCE')) {
+        const [, availableRaw, pendingRaw] = message.split(':')
+        const shown = Math.max(0, Number(availableRaw) || 0).toFixed(2)
+        const pendingTotal = Number(pendingRaw) || 0
+        return NextResponse.json(
+          {
+            error:
+              pendingTotal > 0
+                ? `Insufficient balance. Available: $${shown} (after $${pendingTotal.toFixed(2)} in pending withdrawals)`
+                : `Insufficient balance. Available: $${shown}`,
+          },
+          { status: 400 }
+        )
+      }
+      if (message.startsWith('INVALID_AMOUNT')) {
+        return NextResponse.json({ error: 'Enter a valid amount' }, { status: 400 })
+      }
+      console.error('[withdrawals] request_withdrawal failed:', message)
+      return NextResponse.json({ error: UNAVAILABLE_MESSAGE }, { status: 503 })
     }
 
     return NextResponse.json(withdrawal)
