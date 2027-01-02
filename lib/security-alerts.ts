@@ -43,10 +43,20 @@ async function sendEmail(subject: string, html: string): Promise<void> {
   }
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+// Values can come from user input (e.g. a wallet address), so they are escaped.
 function row(label: string, value: string): string {
   return `<tr>
-    <td style="padding:8px 12px;color:#64748b;font-size:13px;border-bottom:1px solid #e2e8f0;">${label}</td>
-    <td style="padding:8px 12px;color:#0f172a;font-size:13px;border-bottom:1px solid #e2e8f0;font-family:monospace;">${value}</td>
+    <td style="padding:8px 12px;color:#64748b;font-size:13px;border-bottom:1px solid #e2e8f0;">${escapeHtml(label)}</td>
+    <td style="padding:8px 12px;color:#0f172a;font-size:13px;border-bottom:1px solid #e2e8f0;font-family:monospace;">${escapeHtml(value)}</td>
   </tr>`
 }
 
@@ -89,6 +99,39 @@ export async function alertDepositAddressChange(a: DepositAddressAlert): Promise
   await sendEmail(
     `[FortuneX Security] Deposit address ${a.event}: ${a.coin}/${a.network}`,
     shell('Deposit Address Changed', '#dc2626', rows),
+  )
+}
+
+export interface WithdrawalDecisionAlert {
+  decision: 'approved' | 'rejected'
+  amount: number
+  coin?: string | null
+  network?: string | null
+  walletAddress?: string | null
+  userId?: string | null
+  actor?: string | null
+  ip?: string | null
+}
+
+export async function alertWithdrawalDecision(a: WithdrawalDecisionAlert): Promise<void> {
+  const coin = a.coin || 'USDT'
+  const rows =
+    row('Event', `Withdrawal ${a.decision}`) +
+    row('Amount', `${a.amount.toFixed(2)} ${coin}`) +
+    row('Network', a.network || 'unknown') +
+    row('Wallet address', a.walletAddress || 'unknown') +
+    row('User ID', a.userId || 'unknown') +
+    row('Admin', a.actor || 'unknown') +
+    row('IP', a.ip || 'unknown') +
+    row('Time (UTC)', new Date().toISOString())
+
+  await sendEmail(
+    `[FortuneX Security] Withdrawal ${a.decision}: ${a.amount.toFixed(2)} ${coin}`,
+    shell(
+      a.decision === 'approved' ? 'Withdrawal Approved' : 'Withdrawal Rejected',
+      a.decision === 'approved' ? '#dc2626' : '#0f172a',
+      rows,
+    ),
   )
 }
 

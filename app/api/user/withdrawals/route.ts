@@ -12,9 +12,6 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    console.log('[v0] Fetching withdrawals for user:', user.id)
-
-    // Fetch from withdrawals table
     const { data: withdrawals, error: fetchError } = await supabase
       .from('withdrawals')
       .select()
@@ -22,11 +19,9 @@ export async function GET(request: NextRequest) {
       .order('created_at', { ascending: false })
 
     if (fetchError) {
-      console.log('[v0] Withdrawals fetch error:', fetchError.message)
+      console.error('Withdrawals fetch error:', fetchError.message)
       return NextResponse.json([])
     }
-
-    console.log('[v0] Withdrawals fetched:', withdrawals?.length)
 
     // Transform withdrawals to transaction format
     const transformedWithdrawals = (withdrawals || []).map((w: any) => ({
@@ -45,7 +40,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json(transformedWithdrawals)
   } catch (error) {
-    console.error('[v0] Error fetching withdrawals:', error)
+    console.error('Error fetching withdrawals:', error)
     return NextResponse.json(
       { error: error instanceof Error ? error.message : 'Server error' },
       { status: 500 }
